@@ -41,6 +41,11 @@ Si no se especifica --origen, el script busca /opt/jail/siba.tar.gz.
 Si no existe el tarball, crea una base mínima manual con solo lo
 necesario para SSH/SFTP.
 
+Contraseña:
+  Al crear el usuario, el script pedirá la contraseña en la terminal.
+  Ingrésela dos veces cuando se le solicite. Si el usuario ya existe,
+  asígnela manualmente con: passwd USUARIO
+
 Ejemplos:
   $0 -u juan                       # crear usuario solo SFTP (base automática)
   $0 -u juan --shell               # crear usuario con shell + SFTP
