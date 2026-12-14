@@ -1,4 +1,6 @@
 .env
+*.env
+/client-syncers/clients/*/.env
 *.sh
 docker/.env
 /std-dev2/

@@ -12,7 +12,15 @@
 set -u
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
-ENV_FILE_POR_DEFECTO="$SCRIPT_DIR/.env"
+# El .env se busca junto al script (instalacion en /usr/local/bin) o en la
+# carpeta padre (repositorio, con los scripts en client-syncers/).
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    ENV_FILE_POR_DEFECTO="$SCRIPT_DIR/.env"
+elif [ -f "$SCRIPT_DIR/../.env" ]; then
+    ENV_FILE_POR_DEFECTO="$(readlink -f "$SCRIPT_DIR/../.env")"
+else
+    ENV_FILE_POR_DEFECTO="$SCRIPT_DIR/.env"
+fi
 LOG_TAG="siba-local-dir-syncer"
 LOG_SELLO_INICIO=""
 LOG_EPOCH_INICIO=""
@@ -129,7 +137,8 @@ Variables de entorno (prefijo en mayusculas + "_" + sufijo):
 
   Los valores booleanos aceptan: 1/0, true/false, yes/no, on/off, si/no.
   Prioridad: parametros de consola > variables de entorno exportadas > archivo .env > defaults.
-  El .env se busca junto a este script; se lee linea a linea, sin ejecutarlo.
+  El .env se busca junto a este script (o en la carpeta padre si el script
+  vive en client-syncers/); se lee linea a linea, sin ejecutarlo.
 
   Errores frecuentes:
   Barra final. rsync trata distinto "origen" que "origen/": con barra copia

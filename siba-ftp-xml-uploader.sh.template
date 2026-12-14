@@ -14,10 +14,12 @@ Uso: $0 --config <prefijo> [opciones]
    o: $0 --source-dir <ruta> --pattern <patrones> --host <host> --user <user> --password <clave> --remote-dir <ruta_ftp> [opciones]
 
 Parametros obligatorios:
-  --source-dir         Ruta local donde estan los XML origen
+  --source-dir         Ruta local de los archivos de origen
   --pattern            Patron(es) separados por coma
                        ej: --pattern "SIBA_*.xml,FACT_*.xml"
                        ej: --pattern "nagra_46*"
+                       Sube cualquier archivo que coincida, no solo XML
+                       (el nombre del script conserva "xml" por historia).
   --host               Servidor FTP/SFTP destino
                        ej: --host s11.siba.com.co
                        ej: --host 192.168.1.50
@@ -66,6 +68,14 @@ Opciones:
   --overwrite          Procesa y sobrescribe aunque ya exista la copia local
                        renombrada
                        ej: --overwrite
+  --move               Borra del origen cada archivo ya subido con exito.
+                       Si la subida falla, el archivo se queda para el
+                       reintento.
+                       ej: --move
+  --recursive          Busca tambien en subcarpetas y conserva las rutas
+                       relativas. Con SFTP las carpetas del destino deben
+                       existir de antemano: curl no puede crearlas.
+                       ej: --recursive
   --insecure           No valida certificado si se usa FTPS o SFTP
                        ej: --insecure
   --dry-run            Muestra lo que haria sin copiar ni enviar
@@ -101,6 +111,8 @@ Variables de entorno (prefijo en mayusculas + "_" + sufijo):
   <PREFIJO>_CONNECT_TIMEOUT   equivalente a --connect-timeout
   <PREFIJO>_SPEED_TIME        equivalente a --speed-time
   <PREFIJO>_OVERWRITE         equivalente a --overwrite
+  <PREFIJO>_MOVE              equivalente a --move
+  <PREFIJO>_RECURSIVE         equivalente a --recursive
   <PREFIJO>_INSECURE          equivalente a --insecure
   <PREFIJO>_DRY_RUN           equivalente a --dry-run
   <PREFIJO>_SYSLOG            equivalente a --syslog
@@ -123,6 +135,9 @@ Variables de entorno (prefijo en mayusculas + "_" + sufijo):
     renombradas se escriben en la misma carpeta que --source-dir y un patron
     Amplio como "*.xml" las vuelve a encontrar en la corrida siguiente,
     anadiendo otra extension cada vez. Use una carpeta aparte para --tmp-dir.
+    Con --move un residuo previo en SIBA_TMP_DIR cuenta como "ya enviado":
+    el archivo se salta y NO se borra del origen; limpie ese residuo para
+    reintentar.
     %seq no es un contador. Es la posicion dentro del lote ya ordenado; al
     agregar un archivo que ordene antes, los anteriores cambian de nombre.
     "/" en la plantilla. Solo produce un nombre, no un camino: "sub/%name" falla
@@ -207,7 +222,7 @@ log_fin() {
     if [ -n "$LOG_SELLO_INICIO" ]; then
         duracion="$(( $(date +%s) - LOG_EPOCH_INICIO ))s"
     fi
-    log salida "=== FIN | resultado=$codigo | duracion=$duracion | copiados=${copiados:-0} enviados=${enviados:-0} omitidos=${omitidos:-0} fallidos=${fallidos:-0} | $ftp_user@$ftp_host:$ftp_port/$remote_dir ==="
+    log salida "=== FIN | resultado=$codigo | duracion=$duracion | copiados=${copiados:-0} enviados=${enviados:-0} movidos=${movidos:-0} omitidos=${omitidos:-0} fallidos=${fallidos:-0} | $ftp_user@$ftp_host:$ftp_port/$remote_dir ==="
 }
 
 requerir_comando() {
@@ -318,6 +333,8 @@ opciones_valor=(
 # Banderas: --flag|variable_interna|sufijo_env
 opciones_bandera=(
     "--overwrite|opt_overwrite|OVERWRITE"
+    "--move|opt_move|MOVE"
+    "--recursive|opt_recursive|RECURSIVE"
     "--insecure|opt_insecure|INSECURE"
     "--dry-run|opt_dry_run|DRY_RUN"
     "--help|opt_help|HELP"
@@ -340,6 +357,8 @@ curl_connect_timeout="30"
 curl_speed_time="60"
 opt_syslog="false"
 opt_overwrite="false"
+opt_move="false"
+opt_recursive="false"
 opt_insecure="false"
 opt_dry_run="false"
 opt_help="false"
@@ -664,6 +683,9 @@ iniciar_log
 [ -n "$ftp_password" ] || salir_error "Falta --password (o <PREFIJO>_PASSWORD en el .env)"
 [ -n "$remote_dir" ] || salir_error "Falta --remote-dir (o <PREFIJO>_REMOTE_DIR en el .env)"
 [ -d "$source_dir" ] || salir_error "No existe la ruta local: $source_dir"
+# Se quita la barra final para que las rutas relativas que arma --recursive
+# no queden con doble separador.
+[ "$source_dir" != "/" ] && source_dir="${source_dir%/}"
 [[ "$ftp_port" =~ ^[0-9]+$ ]] || salir_error "--port debe ser numerico"
 [[ "$ftp_protocol" =~ ^(ftp|ftps|sftp)$ ]] || salir_error "--protocol debe ser ftp, ftps o sftp"
 [[ "$curl_connect_timeout" =~ ^[0-9]+$ ]] || salir_error "--connect-timeout debe ser numerico"
@@ -679,14 +701,38 @@ agregar_archivos_por_patron() {
     local archivo
     local coincidencias=0
 
-    shopt -s nullglob
-    for archivo in "$source_dir"/$patron; do
-        if [ -f "$archivo" ] && [[ "${archivo,,}" == *.xml ]]; then
+    if [ "$opt_recursive" = "true" ]; then
+        # Con patrones que incluyen "/" se compara la ruta completa; con un
+        # patron simple se compara solo el nombre base, en cualquier subcarpeta.
+        local -a criterio=()
+        if [[ "$patron" == */* ]]; then
+            criterio=(-path "$source_dir/$patron")
+        else
+            criterio=(-name "$patron")
+        fi
+
+        # Si --tmp-dir es una subcarpeta del origen, se poda para no
+        # reprocesar las copias renombradas de corridas anteriores.
+        local -a poda=()
+        if [ -n "$tmp_dir" ] && [ "$tmp_dir" != "$source_dir" ] && \
+           [[ "$tmp_dir" == "$source_dir"/* ]]; then
+            poda=(-path "$tmp_dir" -prune -o)
+        fi
+
+        while IFS= read -r -d '' archivo; do
             archivos+=("$archivo")
             coincidencias=$((coincidencias + 1))
-        fi
-    done
-    shopt -u nullglob
+        done < <(find "$source_dir" "${poda[@]}" -type f \( "${criterio[@]}" \) -print0 2>/dev/null)
+    else
+        shopt -s nullglob
+        for archivo in "$source_dir"/$patron; do
+            if [ -f "$archivo" ]; then
+                archivos+=("$archivo")
+                coincidencias=$((coincidencias + 1))
+            fi
+        done
+        shopt -u nullglob
+    fi
 
     if [ "$coincidencias" -eq 0 ]; then
         archivos_no_encontrados+=("$source_dir/$patron")
@@ -704,7 +750,7 @@ for archivo_no_encontrado in "${archivos_no_encontrados[@]}"; do
 done
 
 if [ "${#archivos[@]}" -eq 0 ]; then
-    log salida "No se encontraron archivos XML para los patrones indicados."
+    log salida "No se encontraron archivos para los patrones indicados."
     exit 0
 fi
 
@@ -718,6 +764,7 @@ fi
 
 copiados=0
 enviados=0
+movidos=0
 omitidos=0
 fallidos=0
 
@@ -726,8 +773,22 @@ for indice in "${!archivos[@]}"; do
     nombre_original=$(basename "$archivo_origen")
     seq=$((indice + 1))
     nombre_destino=$(aplicar_plantilla "$rename_template" "$nombre_original" "$seq")
-    archivo_temporal="$tmp_dir/$nombre_destino"
-    ruta_remota="$remote_dir/$nombre_destino"
+
+    # Con --recursive se conserva la ruta relativa bajo --source-dir, tanto en
+    # la copia de trabajo como en el destino remoto.
+    subdir_relativo=""
+    if [ "$opt_recursive" = "true" ]; then
+        subdir_relativo="$(dirname "${archivo_origen#"$source_dir"/}")"
+        [ "$subdir_relativo" = "." ] && subdir_relativo=""
+    fi
+
+    if [ -n "$subdir_relativo" ]; then
+        archivo_temporal="$tmp_dir/$subdir_relativo/$nombre_destino"
+        ruta_remota="$remote_dir/$subdir_relativo/$nombre_destino"
+    else
+        archivo_temporal="$tmp_dir/$nombre_destino"
+        ruta_remota="$remote_dir/$nombre_destino"
+    fi
     ftp_url="$ftp_protocol://$ftp_host:$ftp_port/$(codificar_url "$ruta_remota")"
     ftp_url_legible="$ftp_protocol://$ftp_host:$ftp_port/$ruta_remota"
 
@@ -743,6 +804,9 @@ for indice in "${!archivos[@]}"; do
             log salida "COPIARIA: $archivo_origen -> $archivo_temporal"
         fi
         log salida "ENVIARIA: $archivo_temporal -> $ftp_url_legible"
+        if [ "$opt_move" = "true" ]; then
+            log salida "MOVERIA: borrar del origen $archivo_origen"
+        fi
         continue
     fi
 
@@ -753,6 +817,11 @@ for indice in "${!archivos[@]}"; do
     fi
 
     if [ "$renombrado" = "true" ]; then
+        mkdir -p "$(dirname "$archivo_temporal")" || {
+            log error "ERROR: No se pudo crear la carpeta de trabajo $(dirname "$archivo_temporal")"
+            fallidos=$((fallidos + 1))
+            continue
+        }
         if ! cp "$archivo_origen" "$archivo_temporal"; then
             log error "ERROR: No se pudo copiar $archivo_origen a $archivo_temporal"
             fallidos=$((fallidos + 1))
@@ -799,12 +868,27 @@ for indice in "${!archivos[@]}"; do
     fi
     enviados=$((enviados + 1))
     log salida "ENVIADO: $archivo_origen -> $ftp_url_legible"
+
+    if [ "$opt_move" = "true" ]; then
+        if rm -f "$archivo_origen"; then
+            movidos=$((movidos + 1))
+            log salida "MOVIDO: borrado del origen $archivo_origen"
+        else
+            log error "ERROR: No se pudo borrar del origen $archivo_origen"
+            fallidos=$((fallidos + 1))
+        fi
+        # La copia de trabajo ya no hace falta como marca de "enviado": el
+        # origen desaparecio. Se elimina para no dejar residuos.
+        if [ "$renombrado" = "true" ]; then
+            rm -f "$archivo_temporal" && log salida "LIMPIO: copia de trabajo eliminada $archivo_temporal"
+        fi
+    fi
 done
 
 if [ "$opt_dry_run" = "true" ]; then
-    log salida "Resumen: coincidencias=${#archivos[@]} enviados=0 fallidos=0"
+    log salida "Resumen: coincidencias=${#archivos[@]} enviados=0 movidos=0 fallidos=0"
 else
-    log salida "Resumen: copiados=$copiados enviados=$enviados omitidos=$omitidos fallidos=$fallidos"
+    log salida "Resumen: copiados=$copiados enviados=$enviados movidos=$movidos omitidos=$omitidos fallidos=$fallidos"
 fi
 
 # El lote completo se procesa aunque algunos fallen, pero el codigo de salida
